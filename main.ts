@@ -99,8 +99,44 @@ let pendingAll = false;
 let cooldown = 0;
 let lockout = 0;
 
+// Internal tallies kept for the record only: they are incremented as the
+// bot acts and are never read back into any trading decision.
+const stats = {
+  barsSeen: 0,
+  gridSells: 0,
+  gridBuys: 0,
+  recoreBuys: 0,
+  fullExits: 0,
+  coreEntries: 0,
+  washoutEntries: 0,
+};
+
+function atOrAboveBps(price: number, ref: number, bps: number): boolean {
+  const threshold = ref * (1 + bps / 10_000);
+  return price >= threshold;
+}
+
+function atOrBelowBps(price: number, ref: number, bps: number): boolean {
+  const threshold = ref * (1 - bps / 10_000);
+  return price <= threshold;
+}
+
+function moveBps(now: number, then: number): number {
+  if (then === 0) return 0;
+  return ((now - then) / then) * 10_000;
+}
+
+function entrySize(state: BarsState, symbol: string, want: bigint): bigint {
+  let size = want;
+  if (size > state.cash) size = state.cash;
+  const room = state.weightRoom(symbol);
+  if (size > room) size = room;
+  return size;
+}
+
 function pushBar(bar: Bar): void {
   const c = Number(bar.c);
+  stats.barsSeen++;
   closes.push(c);
   if (closes.length > 300) closes.shift();
 
@@ -137,7 +173,8 @@ function rsi(): number | null {
 function slopeBps(): number | null {
   if (ema === null || emaTrail.length <= SLOPE_BARS) return null;
   const then = emaTrail[emaTrail.length - 1 - SLOPE_BARS]!;
-  return then === 0 ? null : ((ema - then) / then) * 10_000;
+  if (then === 0) return null;
+  return moveBps(ema, then);
 }
 
 await runBars({
@@ -166,44 +203,55 @@ await runBars({
     const now = closes.length > 0 ? closes[closes.length - 1]! : null;
     if (ema === null || slope === null || now === null) return orders;
 
-    const crash = slope < CRASH_SLOPE_BPS && now < ema * (1 - CRASH_TOLERANCE_BPS / 10_000);
+    const crashSlope = slope < CRASH_SLOPE_BPS;
+    const crashLevel = now < ema * (1 - CRASH_TOLERANCE_BPS / 10_000);
+    const crash = crashSlope && crashLevel;
 
     if (held !== undefined) {
       const value = state.value(symbol, held.qty);
+      const stopHit = value * 10_000n <= held.cost * BigInt(10_000 - STOP_BPS);
       // Decisive full exits first.
-      if (crash || value * 10_000n <= held.cost * BigInt(10_000 - STOP_BPS)) {
+      if (crash || stopHit) {
         orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${state.seq}` });
         pending = `s${state.seq}`;
         pendingAll = true;
         cooldown = COOLDOWN_BARS;
+        stats.fullExits++;
         return orders;
       }
       // Then the grid around the last fill price.
       if (anchor !== null) {
-        if (now >= anchor * (1 + GRID_BAND_BPS / 10_000) && value > GRID_MIN_CORE + (GRID_LOT * 9n) / 10n) {
+        const gridSellLevel = atOrAboveBps(now, anchor, GRID_BAND_BPS);
+        const gridSellRoom = value > GRID_MIN_CORE + (GRID_LOT * 9n) / 10n;
+        const gridBuyLevel = atOrBelowBps(now, anchor, GRID_BAND_BPS);
+        const gridBuyRoom = value < GRID_MAX_CORE && state.cash >= GRID_LOT;
+        const readdTapeOk = slope >= READD_SLOPE_MIN_BPS;
+        const recoreTrimmed = value <= CORE_SIZE - RECORE_LOT;
+        const recoreTrend = slope >= RECORE_SLOPE_BPS;
+        const recoreLevel = atOrAboveBps(now, ema, RECORE_ABOVE_EMA_BPS);
+        const recoreCash = state.cash >= RECORE_LOT;
+        if (gridSellLevel && gridSellRoom) {
           const qty = (held.qty * GRID_LOT) / value;
           if (qty > 0n) {
             orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${state.seq}` });
             pending = `s${state.seq}`;
+            stats.gridSells++;
           }
-        } else if (
-          now <= anchor * (1 - GRID_BAND_BPS / 10_000) &&
-          value < GRID_MAX_CORE &&
-          state.cash >= GRID_LOT &&
-          slope >= READD_SLOPE_MIN_BPS
-        ) {
+        } else if (gridBuyLevel && gridBuyRoom && readdTapeOk) {
           orders.push({ side: 'buy', symbol, notional_quote_units: GRID_LOT, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
           pending = `b${state.seq}`;
+          stats.gridBuys++;
         } else if (
           // Re-core: a strong confirmed uptrend earns the full core back, lot
           // by lot, instead of riding the whole leg on the grid's floor.
-          value <= CORE_SIZE - RECORE_LOT &&
-          slope >= RECORE_SLOPE_BPS &&
-          now >= ema * (1 + RECORE_ABOVE_EMA_BPS / 10_000) &&
-          state.cash >= RECORE_LOT
+          recoreTrimmed &&
+          recoreTrend &&
+          recoreLevel &&
+          recoreCash
         ) {
           orders.push({ side: 'buy', symbol, notional_quote_units: RECORE_LOT, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
           pending = `b${state.seq}`;
+          stats.recoreBuys++;
         }
       }
       return orders;
@@ -213,32 +261,35 @@ await runBars({
     if (cooldown > 0 || closes.length < WARMUP_BARS) return orders;
 
     // Core entry: the tape is not falling, so take the drift position.
-    if (lockout === 0 && !crash && slope >= CORE_SLOPE_MIN_BPS && now >= ema * (1 - CORE_TOLERANCE_BPS / 10_000)) {
-      let size = CORE_SIZE;
-      if (size > state.cash) size = state.cash;
-      const room = state.weightRoom(symbol);
-      if (size > room) size = room;
+    const coreTapeOk = slope >= CORE_SLOPE_MIN_BPS;
+    const coreLevelOk = now >= ema * (1 - CORE_TOLERANCE_BPS / 10_000);
+    const coreClear = lockout === 0 && !crash;
+    if (coreClear && coreTapeOk && coreLevelOk) {
+      const size = entrySize(state, symbol, CORE_SIZE);
       if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
         orders.push({ side: 'buy', symbol, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
         pending = `b${state.seq}`;
+        stats.coreEntries++;
       }
       return orders;
     }
 
     // Washout-bounce entry: a sharp dip that has stopped falling.
-    if (closes.length > WASH_DROP_BARS && slope >= WASH_SLOPE_MIN_BPS) {
+    const washWindowOk = closes.length > WASH_DROP_BARS && slope >= WASH_SLOPE_MIN_BPS;
+    if (washWindowOk) {
       const then = closes[closes.length - 1 - WASH_DROP_BARS]!;
       const before = closes[closes.length - 2]!;
-      const drop = then === 0 ? 0 : ((now - then) / then) * 10_000;
+      const drop = moveBps(now, then);
       const r = rsi();
-      if (drop <= -WASH_DROP_BPS && r !== null && r <= WASH_RSI_MAX && now > before) {
-        let size = WASH_SIZE;
-        if (size > state.cash) size = state.cash;
-        const room = state.weightRoom(symbol);
-        if (size > room) size = room;
+      const washDropHit = drop <= -WASH_DROP_BPS;
+      const washRsiHit = r !== null && r <= WASH_RSI_MAX;
+      const washTurnedUp = now > before;
+      if (washDropHit && washRsiHit && washTurnedUp) {
+        const size = entrySize(state, symbol, WASH_SIZE);
         if (size >= BigInt(state.hello.fees.min_notional_quote_units)) {
           orders.push({ side: 'buy', symbol, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
           pending = `b${state.seq}`;
+          stats.washoutEntries++;
         }
       }
     }
