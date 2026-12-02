@@ -60,8 +60,14 @@ const GRID_MIN_CORE = 500_000_000n;
 const GRID_MAX_CORE = 900_000_000n;
 const READD_SLOPE_MIN_BPS = -10;
 
-const RECORE_SLOPE_MIN_BPS = 15;
+// Re-core rule: when the grid has trimmed the position at least one lot below
+// the core but the uptrend is confirmed (EMA slope at or above
+// RECORE_SLOPE_BPS and the close at least RECORE_ABOVE_EMA_BPS above the
+// EMA), buy RECORE_LOT-sized lots back toward the full core, so a strong leg
+// is ridden at near-full size instead of on the grid's floor.
+const RECORE_SLOPE_BPS = 15;
 const RECORE_ABOVE_EMA_BPS = 8;
+const RECORE_LOT = 110_000_000n; // 110 USDC
 
 const STOP_BPS = 500;
 const CRASH_SLOPE_BPS = -30;
@@ -191,12 +197,12 @@ await runBars({
         } else if (
           // Re-core: a strong confirmed uptrend earns the full core back, lot
           // by lot, instead of riding the whole leg on the grid's floor.
-          value <= CORE_SIZE - GRID_LOT &&
-          slope >= RECORE_SLOPE_MIN_BPS &&
+          value <= CORE_SIZE - RECORE_LOT &&
+          slope >= RECORE_SLOPE_BPS &&
           now >= ema * (1 + RECORE_ABOVE_EMA_BPS / 10_000) &&
-          state.cash >= GRID_LOT
+          state.cash >= RECORE_LOT
         ) {
-          orders.push({ side: 'buy', symbol, notional_quote_units: GRID_LOT, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
+          orders.push({ side: 'buy', symbol, notional_quote_units: RECORE_LOT, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${state.seq}` });
           pending = `b${state.seq}`;
         }
       }
